@@ -978,8 +978,8 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
 
   void _onPanUpdate(DragUpdateDetails details) {
     if (!_dragging) return;
-    final barW = _barSize?.width ?? 320.0;
-    final barH = _barSize?.height ?? 42.0;
+    final barW = _barSize?.width ?? 420.0;
+    final barH = _barSize?.height ?? 56.0;
     final maxX = math.max(_edgeMargin, _lastMaxW - barW - _edgeMargin);
     final maxY = math.max(_edgeMargin, _lastMaxH - barH - _edgeMargin);
     setState(() {
@@ -990,8 +990,8 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
 
   void _onPanEnd(DragEndDetails _) {
     if (!_dragging) return;
-    final barW = _barSize?.width ?? 320.0;
-    final barH = _barSize?.height ?? 42.0;
+    final barW = _barSize?.width ?? 420.0;
+    final barH = _barSize?.height ?? 56.0;
     final availW = math.max(1.0, _lastMaxW - barW - _edgeMargin * 2);
     final availH = math.max(1.0, _lastMaxH - barH - _edgeMargin * 2);
     final xFrac = ((_dragLeft - _edgeMargin) / availW).clamp(0.0, 1.0).toDouble();
@@ -1016,12 +1016,12 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
       child: Material(
         color: const Color.fromRGBO(24, 25, 30, 0.90),
         elevation: 6,
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(28),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           child: Wrap(
-            spacing: 6,
-            runSpacing: 6,
+            spacing: 10,
+            runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               MouseRegion(
@@ -1032,26 +1032,33 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
                   onPanUpdate: _onPanUpdate,
                   onPanEnd: _onPanEnd,
                   onPanCancel: _onPanCancel,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: const [
-                      Icon(
-                        Icons.drag_indicator,
-                        color: Colors.white38,
-                        size: 16,
-                      ),
-                      SizedBox(width: 2),
-                      Icon(
-                        Icons.vpn_key_rounded,
-                        color: Colors.amberAccent,
-                        size: 16,
-                      ),
-                      SizedBox(width: 5),
-                      Text(
-                        '快捷登录:',
-                        style: TextStyle(color: Colors.white70, fontSize: 12),
-                      ),
-                    ],
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.drag_indicator,
+                          color: Colors.white38,
+                          size: 20,
+                        ),
+                        SizedBox(width: 4),
+                        Icon(
+                          Icons.vpn_key_rounded,
+                          color: Colors.amberAccent,
+                          size: 20,
+                        ),
+                        SizedBox(width: 6),
+                        Text(
+                          '快捷登录:',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -1061,45 +1068,51 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
                     foregroundColor: Colors.white,
                     backgroundColor: MyTheme.button,
                     padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 4),
-                    minimumSize: const Size(0, 28),
+                        horizontal: 16, vertical: 8),
+                    minimumSize: const Size(0, 38),
                     shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14)),
+                        borderRadius: BorderRadius.circular(19)),
                   ),
                   onPressed: () async {
                     await WfQuickLoginStore.instance
                         .fillAccount(widget.ffi.sessionId, acc);
                     WfQuickLoginStore.instance.onQuickFillCompleted(widget.id);
                   },
-                  child: Text(acc.label, style: const TextStyle(fontSize: 12)),
+                  child: Text(
+                    acc.label,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                 ),
               IconButton(
                 tooltip: prefs.pinned ? '取消固定' : '固定在此位置',
                 icon: Icon(
                   prefs.pinned ? Icons.push_pin : Icons.push_pin_outlined,
                   color: prefs.pinned ? Colors.amberAccent : Colors.white70,
-                  size: 16,
+                  size: 20,
                 ),
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () =>
                     WfQuickLoginStore.instance.toggleBarPinned(widget.id),
               ),
               IconButton(
                 tooltip: '管理快捷登录账户',
                 icon: const Icon(Icons.settings_outlined,
-                    color: Colors.white70, size: 16),
+                    color: Colors.white70, size: 20),
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () => showWfQuickLoginManagerDialog(
                     widget.id, widget.ffi.dialogManager),
               ),
               IconButton(
                 tooltip: '收起横栏',
                 icon: const Icon(Icons.close_rounded,
-                    color: Colors.white70, size: 16),
+                    color: Colors.white70, size: 20),
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () =>
                     WfQuickLoginStore.instance.dismissBar(widget.id),
               ),
@@ -1134,8 +1147,8 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
               final bar = _buildBar(prefs, creds, constraints.maxWidth);
               _scheduleMeasure();
 
-              final barW = _barSize?.width ?? 320.0;
-              final barH = _barSize?.height ?? 42.0;
+              final barW = _barSize?.width ?? 420.0;
+              final barH = _barSize?.height ?? 56.0;
               final availW =
                   math.max(1.0, constraints.maxWidth - barW - _edgeMargin * 2);
               final availH =
