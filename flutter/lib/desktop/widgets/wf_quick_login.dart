@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
@@ -83,6 +84,49 @@ class WfAccountCredential {
   }
 }
 
+class WfQuickLoginBarPrefs {
+  final double? xFrac;
+  final double? yFrac;
+  final bool pinned;
+
+  const WfQuickLoginBarPrefs({
+    this.xFrac,
+    this.yFrac,
+    this.pinned = false,
+  });
+
+  bool get hasCustomPos => xFrac != null && yFrac != null;
+
+  WfQuickLoginBarPrefs copyWith({
+    double? xFrac,
+    double? yFrac,
+    bool? pinned,
+    bool clearPos = false,
+  }) {
+    return WfQuickLoginBarPrefs(
+      xFrac: clearPos ? null : (xFrac ?? this.xFrac),
+      yFrac: clearPos ? null : (yFrac ?? this.yFrac),
+      pinned: pinned ?? this.pinned,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (xFrac != null) 'xFrac': xFrac,
+        if (yFrac != null) 'yFrac': yFrac,
+        'pinned': pinned,
+      };
+
+  factory WfQuickLoginBarPrefs.fromJson(Map<String, dynamic> raw) {
+    final x = raw['xFrac'];
+    final y = raw['yFrac'];
+    return WfQuickLoginBarPrefs(
+      xFrac: x is num ? x.toDouble().clamp(0.0, 1.0).toDouble() : null,
+      yFrac: y is num ? y.toDouble().clamp(0.0, 1.0).toDouble() : null,
+      pinned: raw['pinned'] == true,
+    );
+  }
+}
+
 /// Per-peer encrypted local credential store.
 /// - Windows: DPAPI CurrentUser (`ProtectedData`) in %APPDATA%\RustDesk\config\wf_quick_login_v1.json
 /// - macOS: metadata JSON in ~/Library/Preferences/com.carriez.RustDesk/ + password in Keychain
@@ -94,8 +138,12 @@ class WfQuickLoginStore {
 
   final ValueNotifier<int> revision = ValueNotifier<int>(0);
   final Map<String, List<WfAccountCredential>> _cache = {};
+  final Map<String, WfQuickLoginBarPrefs> _barPrefs = {};
   final Set<String> _loadedPeers = {};
   final Set<String> _loadingPeers = {};
+  final Set<String> _manualShownPeers = {};
+  final Set<String> _hiddenPeers = {};
+  Future<void> _ioChain = Future<void>.value();
   bool _sending = false;
 
   static bool isLoginWindowUser(String username) {
@@ -104,6 +152,93 @@ class WfQuickLoginStore {
         u == 'root' ||
         u == 'loginwindow' ||
         u == '_windowserver';
+  }
+
+  bool isLoginWindowActive(PeerInfo pi) {
+    return pi.isSet.value &&
+        pi.platform == kPeerPlatformMacOS &&
+        isLoginWindowUser(pi.username);
+  }
+
+  WfQuickLoginBarPrefs getBarPrefs(String peerId) {
+    return _barPrefs[peerId] ?? const WfQuickLoginBarPrefs();
+  }
+
+  bool isBarVisible(String peerId, PeerInfo pi) {
+    if (!pi.isSet.value || getCached(peerId).isEmpty) return false;
+    if (_manualShownPeers.contains(peerId)) return true;
+    final prefs = getBarPrefs(peerId);
+    if (prefs.pinned && !_hiddenPeers.contains(peerId)) return true;
+    if (isLoginWindowActive(pi) && !_hiddenPeers.contains(peerId)) return true;
+    return false;
+  }
+
+  void notifyLoginWindowTransition(String peerId, bool enteredLoginWindow) {
+    if (enteredLoginWindow) {
+      _hiddenPeers.remove(peerId);
+    }
+  }
+
+  Future<void> onToolbarKeyPressed(
+    String peerId,
+    OverlayDialogManager dialogManager,
+    PeerInfo pi,
+  ) async {
+    await ensureLoaded(peerId);
+    if (getCached(peerId).isEmpty) {
+      showWfQuickLoginManagerDialog(peerId, dialogManager);
+      return;
+    }
+    if (isBarVisible(peerId, pi)) {
+      _manualShownPeers.remove(peerId);
+      _hiddenPeers.add(peerId);
+    } else {
+      _hiddenPeers.remove(peerId);
+      _manualShownPeers.add(peerId);
+    }
+    revision.value++;
+  }
+
+  void dismissBar(String peerId) {
+    _manualShownPeers.remove(peerId);
+    _hiddenPeers.add(peerId);
+    revision.value++;
+  }
+
+  void onQuickFillCompleted(String peerId) {
+    if (!getBarPrefs(peerId).pinned && _manualShownPeers.contains(peerId)) {
+      _manualShownPeers.remove(peerId);
+      revision.value++;
+    }
+  }
+
+  Future<void> updateBarPosition(
+      String peerId, double xFrac, double yFrac) async {
+    final next = getBarPrefs(peerId).copyWith(
+      xFrac: xFrac.clamp(0.0, 1.0).toDouble(),
+      yFrac: yFrac.clamp(0.0, 1.0).toDouble(),
+    );
+    _barPrefs[peerId] = next;
+    revision.value++;
+    await _saveBarPrefsToDisk(peerId, next);
+  }
+
+  Future<void> resetBarPosition(String peerId) async {
+    final next = getBarPrefs(peerId).copyWith(clearPos: true);
+    _barPrefs[peerId] = next;
+    revision.value++;
+    await _saveBarPrefsToDisk(peerId, next);
+  }
+
+  Future<void> toggleBarPinned(String peerId) async {
+    final cur = getBarPrefs(peerId);
+    final next = cur.copyWith(pinned: !cur.pinned);
+    _barPrefs[peerId] = next;
+    if (next.pinned) {
+      _hiddenPeers.remove(peerId);
+    }
+    revision.value++;
+    await _saveBarPrefsToDisk(peerId, next);
   }
 
   List<WfAccountCredential> getCached(String peerId) {
@@ -243,8 +378,22 @@ class WfQuickLoginStore {
     await tmp.rename(path);
   }
 
+  Future<T> _enqueueIo<T>(Future<T> Function() op) {
+    final next = _ioChain.then((_) => op());
+    _ioChain = next.then((_) {}, onError: (_) {});
+    return next;
+  }
+
   Future<List<WfAccountCredential>> _loadPeerFromDisk(String peerId) async {
     final root = await _readRootJson();
+    final rawBarPrefs = root['barPrefs'];
+    if (rawBarPrefs is Map && rawBarPrefs[peerId] is Map) {
+      _barPrefs[peerId] = WfQuickLoginBarPrefs.fromJson(
+        Map<String, dynamic>.from(rawBarPrefs[peerId] as Map),
+      );
+    } else {
+      _barPrefs.putIfAbsent(peerId, () => const WfQuickLoginBarPrefs());
+    }
     final peers = root['peers'];
     if (peers is! Map) return [];
     final items = peers[peerId];
@@ -279,8 +428,6 @@ class WfQuickLoginStore {
 
   Future<void> _savePeerToDisk(
       String peerId, List<WfAccountCredential> list) async {
-    final root = await _readRootJson();
-    final peers = Map<String, dynamic>.from(root['peers'] as Map? ?? {});
     final encoded = <Map<String, dynamic>>[];
     for (final acc in list) {
       final entry = <String, dynamic>{
@@ -304,10 +451,27 @@ class WfQuickLoginStore {
       }
       encoded.add(entry);
     }
-    peers[peerId] = encoded;
-    root['version'] = 1;
-    root['peers'] = peers;
-    await _writeRootJson(root);
+    await _enqueueIo(() async {
+      final root = await _readRootJson();
+      final peers = Map<String, dynamic>.from(root['peers'] as Map? ?? {});
+      peers[peerId] = encoded;
+      root['version'] = 1;
+      root['peers'] = peers;
+      await _writeRootJson(root);
+    });
+  }
+
+  Future<void> _saveBarPrefsToDisk(
+      String peerId, WfQuickLoginBarPrefs prefs) async {
+    await _enqueueIo(() async {
+      final root = await _readRootJson();
+      final barPrefs =
+          Map<String, dynamic>.from(root['barPrefs'] as Map? ?? {});
+      barPrefs[peerId] = prefs.toJson();
+      root['version'] = 1;
+      root['barPrefs'] = barPrefs;
+      await _writeRootJson(root);
+    });
   }
 
   Future<String?> _runPsEncoded(
@@ -490,6 +654,14 @@ void showWfQuickLoginManagerDialog(
           },
         ),
         actions: [
+          dialogButton(
+            '重置横栏位置',
+            onPressed: () async {
+              await WfQuickLoginStore.instance.resetBarPosition(peerId);
+              BotToast.showText(text: '已重置横栏至默认位置');
+            },
+            isOutline: true,
+          ),
           dialogButton('Close', onPressed: close, isOutline: true),
           dialogButton(
             '添加账户',
@@ -621,85 +793,71 @@ class WfQuickLoginToolbarButton extends StatefulWidget {
 
 class _WfQuickLoginToolbarButtonState extends State<WfQuickLoginToolbarButton> {
   bool _hover = false;
+  late Listenable _merged;
 
   @override
   void initState() {
     super.initState();
+    _merged = Listenable.merge([
+      widget.ffi.ffiModel,
+      WfQuickLoginStore.instance.revision,
+    ]);
     WfQuickLoginStore.instance.ensureLoaded(widget.id);
   }
 
   @override
+  void didUpdateWidget(covariant WfQuickLoginToolbarButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ffi != widget.ffi) {
+      _merged = Listenable.merge([
+        widget.ffi.ffiModel,
+        WfQuickLoginStore.instance.revision,
+      ]);
+    }
+    if (oldWidget.id != widget.id) {
+      WfQuickLoginStore.instance.ensureLoaded(widget.id);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<int>(
-      valueListenable: WfQuickLoginStore.instance.revision,
-      builder: (ctx, _, __) {
-        final creds = WfQuickLoginStore.instance.getCached(widget.id);
+    return AnimatedBuilder(
+      animation: _merged,
+      builder: (ctx, _) {
+        final barVisible = WfQuickLoginStore.instance
+            .isBarVisible(widget.id, widget.ffi.ffiModel.pi);
         return Container(
           margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
           child: MouseRegion(
+            cursor: SystemMouseCursors.click,
             onEnter: (_) => setState(() => _hover = true),
             onExit: (_) => setState(() => _hover = false),
-            child: PopupMenuButton<String>(
-              tooltip: '系统账户快捷登录',
-              padding: EdgeInsets.zero,
-              onOpened: () =>
-                  WfQuickLoginStore.instance.ensureLoaded(widget.id),
-              onSelected: (value) {
-                if (value == '__manage__') {
-                  showWfQuickLoginManagerDialog(
-                      widget.id, widget.ffi.dialogManager);
-                  return;
-                }
-                final acc = creds.cast<WfAccountCredential?>().firstWhere(
-                      (e) => e?.id == value,
-                      orElse: () => null,
-                    );
-                if (acc != null) {
-                  WfQuickLoginStore.instance
-                      .fillAccount(widget.ffi.sessionId, acc);
-                }
-              },
-              itemBuilder: (_) {
-                final items = <PopupMenuEntry<String>>[];
-                for (final acc in creds) {
-                  items.add(PopupMenuItem<String>(
-                    value: acc.id,
-                    child: Row(
-                      children: [
-                        const Icon(Icons.login_rounded, size: 16),
-                        const SizedBox(width: 8),
-                        Text('填入 ${acc.label} 密码'),
-                      ],
-                    ),
-                  ));
-                }
-                if (creds.isNotEmpty) {
-                  items.add(const PopupMenuDivider());
-                }
-                items.add(const PopupMenuItem<String>(
-                  value: '__manage__',
-                  child: Row(
-                    children: [
-                      Icon(Icons.manage_accounts_outlined, size: 16),
-                      SizedBox(width: 8),
-                      Text('管理本机账户密码…'),
-                    ],
-                  ),
-                ));
-                return items;
-              },
-              child: Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: _hover ? MyTheme.accent : MyTheme.button,
-                  borderRadius: BorderRadius.circular(8),
+            child: Tooltip(
+              message: '快捷登录横栏（左键显/隐，右键管理密码）',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => WfQuickLoginStore.instance.onToolbarKeyPressed(
+                  widget.id,
+                  widget.ffi.dialogManager,
+                  widget.ffi.ffiModel.pi,
                 ),
-                alignment: Alignment.center,
-                child: const Icon(
-                  Icons.vpn_key_rounded,
-                  color: Colors.white,
-                  size: 18,
+                onSecondaryTap: () => showWfQuickLoginManagerDialog(
+                  widget.id,
+                  widget.ffi.dialogManager,
+                ),
+                child: Container(
+                  width: 32,
+                  height: 32,
+                  decoration: BoxDecoration(
+                    color: _hover ? MyTheme.accent : MyTheme.button,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    Icons.vpn_key_rounded,
+                    color: barVisible ? Colors.amberAccent : Colors.white,
+                    size: 18,
+                  ),
                 ),
               ),
             ),
@@ -725,89 +883,294 @@ class WfLoginWindowQuickBar extends StatefulWidget {
 }
 
 class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
-  late final Listenable _merged;
+  static const double _edgeMargin = 8.0;
+
+  late Listenable _merged;
+  bool _wasLoginWindow = false;
+  final GlobalKey _containerKey = GlobalKey();
+  final GlobalKey _barKey = GlobalKey();
+  Size? _barSize;
+  bool _dragging = false;
+  double _dragLeft = 0.0;
+  double _dragTop = 0.0;
+  double _lastMaxW = 1280.0;
+  double _lastMaxH = 720.0;
 
   @override
   void initState() {
     super.initState();
+    _wasLoginWindow = WfQuickLoginStore.instance
+        .isLoginWindowActive(widget.ffi.ffiModel.pi);
     _merged = Listenable.merge([
       widget.ffi.ffiModel,
       WfQuickLoginStore.instance.revision,
     ]);
+    widget.ffi.ffiModel.addListener(_onFfiChanged);
     WfQuickLoginStore.instance.ensureLoaded(widget.id);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Positioned(
-      top: 52,
-      left: 16,
-      right: 16,
-      child: AnimatedBuilder(
-        animation: _merged,
-        builder: (ctx, _) {
-          final pi = widget.ffi.ffiModel.pi;
-          if (!pi.isSet.value ||
-              pi.platform != kPeerPlatformMacOS ||
-              !WfQuickLoginStore.isLoginWindowUser(pi.username)) {
-            return const SizedBox.shrink();
-          }
-          final creds = WfQuickLoginStore.instance.getCached(widget.id);
-          if (creds.isEmpty) {
-            return const SizedBox.shrink();
-          }
-          return Center(
-            child: Material(
-              color: const Color.fromRGBO(24, 25, 30, 0.88),
-              elevation: 6,
-              borderRadius: BorderRadius.circular(20),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    const Icon(
-                      Icons.vpn_key_rounded,
-                      color: Colors.amberAccent,
-                      size: 16,
-                    ),
-                    const Text(
-                      '快捷登录:',
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
-                    ),
-                    for (final acc in creds)
-                      TextButton(
-                        style: TextButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          backgroundColor: MyTheme.button,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 4),
-                          minimumSize: const Size(0, 28),
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14)),
-                        ),
-                        onPressed: () => WfQuickLoginStore.instance
-                            .fillAccount(widget.ffi.sessionId, acc),
-                        child: Text(acc.label,
-                            style: const TextStyle(fontSize: 12)),
+  void didUpdateWidget(covariant WfLoginWindowQuickBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ffi != widget.ffi) {
+      oldWidget.ffi.ffiModel.removeListener(_onFfiChanged);
+      widget.ffi.ffiModel.addListener(_onFfiChanged);
+      _merged = Listenable.merge([
+        widget.ffi.ffiModel,
+        WfQuickLoginStore.instance.revision,
+      ]);
+      _wasLoginWindow = WfQuickLoginStore.instance
+          .isLoginWindowActive(widget.ffi.ffiModel.pi);
+    }
+    if (oldWidget.id != widget.id) {
+      _barSize = null;
+      _dragging = false;
+      WfQuickLoginStore.instance.ensureLoaded(widget.id);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.ffi.ffiModel.removeListener(_onFfiChanged);
+    super.dispose();
+  }
+
+  void _onFfiChanged() {
+    final inLogin = WfQuickLoginStore.instance
+        .isLoginWindowActive(widget.ffi.ffiModel.pi);
+    if (inLogin && !_wasLoginWindow) {
+      WfQuickLoginStore.instance.notifyLoginWindowTransition(widget.id, true);
+    }
+    _wasLoginWindow = inLogin;
+  }
+
+  void _scheduleMeasure() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ro = _barKey.currentContext?.findRenderObject();
+      if (ro is RenderBox && ro.hasSize) {
+        final sz = ro.size;
+        if (_barSize == null ||
+            (_barSize!.width - sz.width).abs() > 1.0 ||
+            (_barSize!.height - sz.height).abs() > 1.0) {
+          setState(() => _barSize = sz);
+        }
+      }
+    });
+  }
+
+  void _onPanStart(DragStartDetails _) {
+    final barRo = _barKey.currentContext?.findRenderObject();
+    final boxRo = _containerKey.currentContext?.findRenderObject();
+    if (barRo is RenderBox &&
+        barRo.hasSize &&
+        boxRo is RenderBox &&
+        boxRo.hasSize) {
+      final pos = barRo.localToGlobal(Offset.zero, ancestor: boxRo);
+      setState(() {
+        _barSize = barRo.size;
+        _dragging = true;
+        _dragLeft = pos.dx;
+        _dragTop = pos.dy;
+      });
+    }
+  }
+
+  void _onPanUpdate(DragUpdateDetails details) {
+    if (!_dragging) return;
+    final barW = _barSize?.width ?? 320.0;
+    final barH = _barSize?.height ?? 42.0;
+    final maxX = math.max(_edgeMargin, _lastMaxW - barW - _edgeMargin);
+    final maxY = math.max(_edgeMargin, _lastMaxH - barH - _edgeMargin);
+    setState(() {
+      _dragLeft = (_dragLeft + details.delta.dx).clamp(_edgeMargin, maxX).toDouble();
+      _dragTop = (_dragTop + details.delta.dy).clamp(_edgeMargin, maxY).toDouble();
+    });
+  }
+
+  void _onPanEnd(DragEndDetails _) {
+    if (!_dragging) return;
+    final barW = _barSize?.width ?? 320.0;
+    final barH = _barSize?.height ?? 42.0;
+    final availW = math.max(1.0, _lastMaxW - barW - _edgeMargin * 2);
+    final availH = math.max(1.0, _lastMaxH - barH - _edgeMargin * 2);
+    final xFrac = ((_dragLeft - _edgeMargin) / availW).clamp(0.0, 1.0).toDouble();
+    final yFrac = ((_dragTop - _edgeMargin) / availH).clamp(0.0, 1.0).toDouble();
+    setState(() => _dragging = false);
+    WfQuickLoginStore.instance.updateBarPosition(widget.id, xFrac, yFrac);
+  }
+
+  void _onPanCancel() {
+    if (_dragging) {
+      setState(() => _dragging = false);
+    }
+  }
+
+  Widget _buildBar(
+    WfQuickLoginBarPrefs prefs,
+    List<WfAccountCredential> creds,
+    double maxWidth,
+  ) {
+    final pill = ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: math.max(220.0, maxWidth - 16.0)),
+      child: Material(
+        color: const Color.fromRGBO(24, 25, 30, 0.90),
+        elevation: 6,
+        borderRadius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              MouseRegion(
+                cursor: SystemMouseCursors.grab,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onPanStart: _onPanStart,
+                  onPanUpdate: _onPanUpdate,
+                  onPanEnd: _onPanEnd,
+                  onPanCancel: _onPanCancel,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: const [
+                      Icon(
+                        Icons.drag_indicator,
+                        color: Colors.white38,
+                        size: 16,
                       ),
-                    IconButton(
-                      tooltip: '管理快捷登录账户',
-                      icon: const Icon(Icons.settings_outlined,
-                          color: Colors.white70, size: 16),
-                      padding: EdgeInsets.zero,
-                      constraints:
-                          const BoxConstraints(minWidth: 28, minHeight: 28),
-                      onPressed: () => showWfQuickLoginManagerDialog(
-                          widget.id, widget.ffi.dialogManager),
-                    ),
-                  ],
+                      SizedBox(width: 2),
+                      Icon(
+                        Icons.vpn_key_rounded,
+                        color: Colors.amberAccent,
+                        size: 16,
+                      ),
+                      SizedBox(width: 5),
+                      Text(
+                        '快捷登录:',
+                        style: TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
+              for (final acc in creds)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    backgroundColor: MyTheme.button,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 4),
+                    minimumSize: const Size(0, 28),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: () async {
+                    await WfQuickLoginStore.instance
+                        .fillAccount(widget.ffi.sessionId, acc);
+                    WfQuickLoginStore.instance.onQuickFillCompleted(widget.id);
+                  },
+                  child: Text(acc.label, style: const TextStyle(fontSize: 12)),
+                ),
+              IconButton(
+                tooltip: prefs.pinned ? '取消固定' : '固定在此位置',
+                icon: Icon(
+                  prefs.pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                  color: prefs.pinned ? Colors.amberAccent : Colors.white70,
+                  size: 16,
+                ),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: () =>
+                    WfQuickLoginStore.instance.toggleBarPinned(widget.id),
+              ),
+              IconButton(
+                tooltip: '管理快捷登录账户',
+                icon: const Icon(Icons.settings_outlined,
+                    color: Colors.white70, size: 16),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: () => showWfQuickLoginManagerDialog(
+                    widget.id, widget.ffi.dialogManager),
+              ),
+              IconButton(
+                tooltip: '收起横栏',
+                icon: const Icon(Icons.close_rounded,
+                    color: Colors.white70, size: 16),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: () =>
+                    WfQuickLoginStore.instance.dismissBar(widget.id),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    return KeyedSubtree(key: _barKey, child: pill);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fill(
+      child: LayoutBuilder(
+        key: _containerKey,
+        builder: (ctx, constraints) {
+          _lastMaxW = constraints.maxWidth;
+          _lastMaxH = constraints.maxHeight;
+          return AnimatedBuilder(
+            animation: _merged,
+            builder: (ctx, _) {
+              final pi = widget.ffi.ffiModel.pi;
+              if (!WfQuickLoginStore.instance.isBarVisible(widget.id, pi)) {
+                return const SizedBox.shrink();
+              }
+              final creds = WfQuickLoginStore.instance.getCached(widget.id);
+              if (creds.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              final prefs = WfQuickLoginStore.instance.getBarPrefs(widget.id);
+              final bar = _buildBar(prefs, creds, constraints.maxWidth);
+              _scheduleMeasure();
+
+              final barW = _barSize?.width ?? 320.0;
+              final barH = _barSize?.height ?? 42.0;
+              final availW =
+                  math.max(1.0, constraints.maxWidth - barW - _edgeMargin * 2);
+              final availH =
+                  math.max(1.0, constraints.maxHeight - barH - _edgeMargin * 2);
+
+              final double left;
+              final double top;
+              if (_dragging) {
+                left = _dragLeft;
+                top = _dragTop;
+              } else if (!prefs.hasCustomPos) {
+                left = math.max(
+                    _edgeMargin, (constraints.maxWidth - barW) / 2.0);
+                top = math.min(
+                    52.0, math.max(_edgeMargin, constraints.maxHeight - barH - _edgeMargin));
+              } else {
+                left = _edgeMargin +
+                    prefs.xFrac!.clamp(0.0, 1.0).toDouble() * availW;
+                top = _edgeMargin +
+                    prefs.yFrac!.clamp(0.0, 1.0).toDouble() * availH;
+              }
+
+              return Stack(
+                children: [
+                  Positioned(
+                    left: left,
+                    top: top,
+                    child: Opacity(
+                      opacity: _barSize == null ? 0.0 : 1.0,
+                      child: bar,
+                    ),
+                  ),
+                ],
+              );
+            },
           );
         },
       ),
