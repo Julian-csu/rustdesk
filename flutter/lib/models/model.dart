@@ -39,6 +39,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
+import '../desktop/widgets/wf_quick_login.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
@@ -122,6 +123,8 @@ class FfiModel with ChangeNotifier {
   Timer? _restartReconnectDelayTimer;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
+  DateTime? _wfSilentReconnectStartTime;
+  int _wfSilentReconnectAttempts = 0;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
   bool _viewOnly = false;
@@ -972,6 +975,33 @@ class FfiModel with ChangeNotifier {
       if (!hasRetry) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
+      if (WfSilentReconnect.shouldSuppressWarning(
+        type: type,
+        title: title,
+        text: text,
+        hasRetry: hasRetry,
+        peerWasConnected: _pi.isSet.isTrue,
+      )) {
+        _wfSilentReconnectStartTime ??= DateTime.now();
+        final elapsed =
+            DateTime.now().difference(_wfSilentReconnectStartTime!).inSeconds;
+        if (elapsed < WfSilentReconnect.maxSilentWindowSecs) {
+          _wfSilentReconnectAttempts++;
+          _timer?.cancel();
+          dialogManager.dismissAll();
+          dialogManager.showLoading(translate('Connecting...'),
+              onCancel: closeConnection);
+          final delaySec =
+              WfSilentReconnect.nextDelaySeconds(_wfSilentReconnectAttempts);
+          _timer = Timer(Duration(seconds: delaySec), () {
+            if (parent.target?.closed == true) return;
+            reconnect(dialogManager, sessionId, false);
+          });
+          return;
+        }
+        _wfSilentReconnectStartTime = null;
+        _wfSilentReconnectAttempts = 0;
+      }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     }
   }
@@ -979,6 +1009,8 @@ class FfiModel with ChangeNotifier {
   void resetRestartReconnectState() {
     _restartReconnectDelayTimer?.cancel();
     _restartReconnectDelayTimer = null;
+    _wfSilentReconnectStartTime = null;
+    _wfSilentReconnectAttempts = 0;
   }
 
   void beginAndroidDocumentPicker() {
