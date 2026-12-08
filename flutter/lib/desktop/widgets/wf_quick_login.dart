@@ -38,7 +38,11 @@ class WfSilentReconnect {
         tx.contains('connection reset') ||
         tx.contains('connection closed') ||
         tx.contains('early eof') ||
-        tx.contains('failed to connect via rendezvous server');
+        tx.contains('failed to connect via rendezvous server') ||
+        tx.contains('failed to connect to rendezvous server') ||
+        tx.contains('failed to connect to relay server') ||
+        tx.contains('timed out') ||
+        tx.contains('timeout');
   }
 
   static int nextDelaySeconds(int attempt) {
@@ -735,24 +739,24 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _merged,
-      builder: (ctx, _) {
-        final pi = widget.ffi.ffiModel.pi;
-        if (pi.isSet.isFalse ||
-            pi.platform != kPeerPlatformMacOS ||
-            !WfQuickLoginStore.isLoginWindowUser(pi.username)) {
-          return const Offstage();
-        }
-        final creds = WfQuickLoginStore.instance.getCached(widget.id);
-        if (creds.isEmpty) {
-          return const Offstage();
-        }
-        return Positioned(
-          top: 52,
-          left: 16,
-          right: 16,
-          child: Center(
+    return Positioned(
+      top: 52,
+      left: 16,
+      right: 16,
+      child: AnimatedBuilder(
+        animation: _merged,
+        builder: (ctx, _) {
+          final pi = widget.ffi.ffiModel.pi;
+          if (!pi.isSet.value ||
+              pi.platform != kPeerPlatformMacOS ||
+              !WfQuickLoginStore.isLoginWindowUser(pi.username)) {
+            return const SizedBox.shrink();
+          }
+          final creds = WfQuickLoginStore.instance.getCached(widget.id);
+          if (creds.isEmpty) {
+            return const SizedBox.shrink();
+          }
+          return Center(
             child: Material(
               color: const Color.fromRGBO(24, 25, 30, 0.88),
               elevation: 6,
@@ -804,9 +808,9 @@ class _WfLoginWindowQuickBarState extends State<WfLoginWindowQuickBar> {
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
